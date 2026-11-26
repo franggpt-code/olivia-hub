@@ -13,7 +13,7 @@
  */
 
 const HUB_DATA = {
-  lastUpdated: "14 de Noviembre de 2026",
+  lastUpdated: "26 de Noviembre de 2026",
   course: "4.º de Educación Primaria",
   editorial: "Santillana · Proyecto CLAVES / Construyendo Mundos",
   student: "Olivia",

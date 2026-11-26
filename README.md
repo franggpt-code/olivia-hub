@@ -37,11 +37,12 @@ Permite consultar, buscar y navegar directamente a cualquiera de los temas de re
 
 ## 🏗️ Arquitectura Técnica
 
-- **SPA 100% Autocontenida:** Sin frameworks pesados ni pasos de transpilación lentos.
-- **Tailwind CSS Precompilado:** Estilos limpios y consistentes en cualquier dispositivo o tablet escolar (iPad).
-- **Web Audio API:** Efectos auditivos sintetizados para navegación lúdica.
-- **Buscador en Tiempo Real:** Permite filtrar instantáneamente por conceptos curriculares (ej: *fotosíntesis, agudas, salud, números romanos*).
-- **Diseño Blindado (WCAG AAA):** Encabezado 100% sólido para evitar errores de superposición y contraste probado de textos.
+- **SPA 100% Autocontenida:** Sin frameworks ni dependencias CSS pesadas; carga instantánea en cualquier dispositivo o tablet escolar (iPad).
+- **Sistema de Diseño Moderno en CSS Nativo (`css/style.css`):** Variables semánticas por asignatura, Grid/Subgrid, Container Queries, View Transitions y Popover API nativo con fallbacks progresivos.
+- **Lanzador Rápido Bento y Progreso Local:** Vista superior con acceso directo `T1`/`T2`/`T3` a las 3 asignaturas, historial de temas recientes, favoritos (`⭐`) y marca de repasados (`✓`) guardados en `localStorage`.
+- **Buscador Inteligente sin Tildes:** Filtra en tiempo real por título, asignatura o saberes clave (ej: *multiplicacion, llanas, fotosintesis, numeros romanos*) con chips de acceso rápido y atajo `/`.
+- **Web Audio API y Confeti:** Efectos auditivos sintetizados y celebración visual al completar temas repasados.
+- **Diseño Blindado (WCAG AAA):** Encabezado 100% sólido anti-solapamiento, contraste verificado y accesibilidad completa por teclado y lectores de pantalla.
 
 ---
 

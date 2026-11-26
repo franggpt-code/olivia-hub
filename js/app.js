@@ -6,38 +6,174 @@
 
 class HubApp {
   constructor() {
-    this.sound = new SoundManager();
-    this.currentFilter = 'all'; // 'all', 'matematicas', 'lengua', 'science', 'extras'
+    this.storageKey = 'olivia_hub_state_v1';
+    this.sound = window.soundManager || new SoundManager();
+    this.state = this.loadState();
+    this.sound.soundEnabled = this.state.soundEnabled;
+
+    this.currentFilter = 'all';
     this.searchQuery = '';
+    this.toastTimeout = null;
+    this.announceTimeout = null;
+    this.lastFocusedBeforeToast = null;
+
+    this.quickChipSuggestions = [
+      'Multiplicación',
+      'Palabras llanas',
+      'Cinco reinos',
+      'Plantas',
+      'Números romanos',
+      'Pronombres'
+    ];
+
     this.init();
   }
 
   init() {
     document.addEventListener('DOMContentLoaded', () => {
-      this.sound.initContext();
+      this.applyGreeting();
       this.renderStats();
-      this.renderSubjects();
+      this.renderProgress();
+      this.renderQuickChips();
+      this.renderBento();
+      this.renderRecent();
+      this.renderFilterBar();
+      this.renderSubjects(false);
+      this.updateSoundButton();
       this.setupEventListeners();
-      console.log('🌟 Olivia Hub iniciado correctamente con', this.getTotalTopicsCount(), 'temas cargados.');
     });
   }
 
+  loadState() {
+    const fallback = {
+      favorites: [],
+      reviewed: [],
+      recent: [],
+      soundEnabled: true
+    };
+    try {
+      const raw = localStorage.getItem(this.storageKey);
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw);
+      return {
+        favorites: Array.isArray(parsed.favorites) ? parsed.favorites : [],
+        reviewed: Array.isArray(parsed.reviewed) ? parsed.reviewed : [],
+        recent: Array.isArray(parsed.recent) ? parsed.recent : [],
+        soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true
+      };
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  saveState() {
+    try {
+      localStorage.setItem(this.storageKey, JSON.stringify(this.state));
+    } catch (e) {}
+  }
+
+  prefersReducedMotion() {
+    return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  normalizeText(str) {
+    return String(str || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim();
+  }
+
+  escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  getAllTopics() {
+    const list = [];
+    HUB_DATA.subjects.forEach((subject) => {
+      subject.topics.forEach((topic) => {
+        list.push({ subject, topic });
+      });
+    });
+    return list;
+  }
+
+  findTopicById(topicId) {
+    for (const subject of HUB_DATA.subjects) {
+      const topic = subject.topics.find((t) => t.id === topicId);
+      if (topic) return { subject, topic };
+    }
+    return null;
+  }
+
+  applyGreeting() {
+    const heading = document.getElementById('main-content');
+    if (!heading) return;
+    const hour = new Date().getHours();
+    let greeting = '¡Hola, Olivia! ¿Qué entrenamos hoy?';
+    if (hour >= 6 && hour < 14) {
+      greeting = '¡Buenos días, Olivia! ¿Qué entrenamos hoy?';
+    } else if (hour >= 14 && hour < 21) {
+      greeting = '¡Buenas tardes, Olivia! ¿Qué entrenamos hoy?';
+    } else {
+      greeting = '¡Buenas noches, Olivia! ¿Repasamos un poco?';
+    }
+    heading.textContent = greeting;
+  }
+
   setupEventListeners() {
-    // Escuchar entrada de búsqueda
     const searchInput = document.getElementById('search-input');
+    const searchClear = document.getElementById('search-clear');
+
     if (searchInput) {
       searchInput.addEventListener('input', (e) => {
-        this.searchQuery = e.target.value.toLowerCase().trim();
-        this.renderSubjects();
+        this.searchQuery = e.target.value;
+        if (searchClear) searchClear.hidden = !this.searchQuery.trim();
+        this.renderBento();
+        this.renderRecent();
+        this.renderSubjects(false);
+        this.scheduleResultAnnouncement();
+      });
+
+      searchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && this.searchQuery) {
+          e.preventDefault();
+          this.clearSearch();
+        }
       });
     }
 
-    // Toggle de sonido
+    if (searchClear) {
+      searchClear.addEventListener('click', () => {
+        this.sound.playClick();
+        this.clearSearch();
+        if (searchInput) searchInput.focus();
+      });
+    }
+
+    // Atajo de teclado '/' para ir al buscador
+    document.addEventListener('keydown', (e) => {
+      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const activeTag = document.activeElement ? document.activeElement.tagName : '';
+        if (activeTag !== 'INPUT' && activeTag !== 'TEXTAREA' && activeTag !== 'SELECT') {
+          e.preventDefault();
+          if (searchInput) searchInput.focus();
+        }
+      }
+    });
+
     const soundToggle = document.getElementById('sound-toggle');
     if (soundToggle) {
       soundToggle.addEventListener('click', () => {
         const enabled = this.sound.toggleSound();
-        soundToggle.innerHTML = enabled ? '🔊 <span class="hidden sm:inline">Sonido ON</span>' : '🔇 <span class="hidden sm:inline">Sonido OFF</span>';
+        this.state.soundEnabled = enabled;
+        this.saveState();
+        this.updateSoundButton();
         if (enabled) {
           this.sound.initContext();
           this.sound.playClick();
@@ -45,18 +181,85 @@ class HubApp {
       });
     }
 
-    // Inicializar audio al primer toque en la pantalla
-    document.addEventListener('click', () => {
+    // Pausar cierre automático del toast cuando el puntero o el foco estén dentro
+    const toast = document.getElementById('toast-notification');
+    if (toast) {
+      toast.addEventListener('mouseenter', () => {
+        if (this.toastTimeout) clearTimeout(this.toastTimeout);
+      });
+      toast.addEventListener('mouseleave', () => {
+        this.scheduleToastHide();
+      });
+      toast.addEventListener('focusin', () => {
+        if (this.toastTimeout) clearTimeout(this.toastTimeout);
+      });
+      toast.addEventListener('focusout', () => {
+        if (!toast.contains(document.activeElement)) {
+          this.scheduleToastHide();
+        }
+      });
+
+      const toastClose = toast.querySelector('.toast-close');
+      if (toastClose) {
+        toastClose.addEventListener('click', () => {
+          this.hideToast(true);
+        });
+      }
+    }
+
+    // Delegación global de clics basada en data-action
+    document.addEventListener('click', (e) => {
       this.sound.initContext();
-    }, { once: true });
+
+      const actionEl = e.target.closest('[data-action]');
+      if (!actionEl) return;
+
+      const action = actionEl.getAttribute('data-action');
+      if (action === 'set-filter') {
+        const filterId = actionEl.getAttribute('data-filter');
+        this.setFilter(filterId);
+      } else if (action === 'quick-chip') {
+        const query = actionEl.getAttribute('data-query') || '';
+        this.applyQuickChip(query);
+      } else if (action === 'open-topic') {
+        const topicId = actionEl.getAttribute('data-topic-id');
+        this.recordTopicVisit(topicId);
+        this.sound.playSuccess();
+      } else if (action === 'copy-url') {
+        const url = actionEl.getAttribute('data-url');
+        const title = actionEl.getAttribute('data-title');
+        this.copyUrl(url, title, actionEl);
+      } else if (action === 'toggle-favorite') {
+        const topicId = actionEl.getAttribute('data-topic-id');
+        this.toggleFavorite(topicId);
+      } else if (action === 'toggle-reviewed') {
+        const topicId = actionEl.getAttribute('data-topic-id');
+        this.toggleReviewed(topicId);
+      } else if (action === 'clear-search') {
+        this.sound.playClick();
+        this.clearSearch();
+      } else if (action === 'clear-recent') {
+        this.sound.playClick();
+        this.state.recent = [];
+        this.saveState();
+        this.renderRecent();
+      }
+    });
   }
 
-  getTotalTopicsCount() {
-    return HUB_DATA.subjects.reduce((sum, s) => sum + s.topics.length, 0);
+  updateSoundButton() {
+    const soundToggle = document.getElementById('sound-toggle');
+    const icon = document.getElementById('sound-icon');
+    const label = document.getElementById('sound-text');
+    if (!soundToggle || !icon || !label) return;
+    const enabled = this.sound.soundEnabled;
+    soundToggle.setAttribute('aria-pressed', String(enabled));
+    icon.textContent = enabled ? '🔊' : '🔇';
+    label.textContent = enabled ? 'Sonido ON' : 'Sonido OFF';
   }
 
   renderStats() {
-    const totalTopics = this.getTotalTopicsCount();
+    const totalTopics = this.getAllTopics().length;
     const totalSubjects = HUB_DATA.subjects.length;
 
     const elTotalTemas = document.getElementById('stat-total-temas');
@@ -64,52 +267,402 @@ class HubApp {
 
     const elTotalAsig = document.getElementById('stat-total-asignaturas');
     if (elTotalAsig) elTotalAsig.textContent = totalSubjects;
+
+    const elFooterUpdated = document.getElementById('footer-updated');
+    if (elFooterUpdated) elFooterUpdated.textContent = HUB_DATA.lastUpdated;
+
+    const elFooterEditorial = document.getElementById('footer-editorial');
+    if (elFooterEditorial) elFooterEditorial.textContent = HUB_DATA.editorial;
+  }
+
+  renderProgress() {
+    const allIds = new Set(this.getAllTopics().map((item) => item.topic.id));
+    const reviewedCount = this.state.reviewed.filter((id) => allIds.has(id)).length;
+    const total = allIds.size;
+    const pct = total > 0 ? Math.round((reviewedCount / total) * 100) : 0;
+
+    const summary = document.getElementById('progress-summary');
+    const bar = document.getElementById('progress-bar');
+    const fill = document.getElementById('progress-fill');
+    const hint = document.getElementById('progress-hint');
+
+    if (summary) summary.textContent = `${reviewedCount} / ${total} repasados`;
+    if (bar) bar.setAttribute('aria-valuenow', String(pct));
+    if (fill) fill.style.width = `${pct}%`;
+
+    if (hint) {
+      if (reviewedCount === 0) {
+        hint.textContent = 'Marca con ⭐ tus temas favoritos o con ✓ los que ya hayas repasado.';
+      } else if (reviewedCount === total) {
+        hint.textContent = '¡Enhorabuena, Olivia! Has completado todos los temas del curso.';
+      } else {
+        hint.textContent = `¡Genial! Llevas un ${pct}% del curso repasado. ¡A por el siguiente tema!`;
+      }
+    }
+  }
+
+  renderQuickChips() {
+    const container = document.getElementById('quick-chips');
+    if (!container) return;
+
+    const chipsHtml = this.quickChipSuggestions
+      .map(
+        (term) => `
+          <button type="button" class="quick-chip" data-action="quick-chip" data-query="${this.escapeHtml(term)}">
+            ${this.escapeHtml(term)}
+          </button>
+        `
+      )
+      .join('');
+
+    container.innerHTML = `<span class="quick-chips-label">Búsqueda rápida:</span>${chipsHtml}`;
+  }
+
+  applyQuickChip(query) {
+    this.sound.playClick();
+    const searchInput = document.getElementById('search-input');
+    const searchClear = document.getElementById('search-clear');
+    this.searchQuery = query;
+    if (searchInput) searchInput.value = query;
+    if (searchClear) searchClear.hidden = false;
+    this.renderBento();
+    this.renderRecent();
+    this.renderSubjects(true);
+    this.scheduleResultAnnouncement();
+  }
+
+  renderBento() {
+    const container = document.getElementById('bento-container');
+    if (!container) return;
+
+    const showBento = this.currentFilter === 'all' && !this.searchQuery.trim();
+    container.hidden = !showBento;
+    if (!showBento) {
+      container.innerHTML = '';
+      return;
+    }
+
+    const cardsHtml = HUB_DATA.subjects
+      .map((subject) => {
+        const sortedTopics = [...subject.topics].sort((a, b) => a.topicNumber - b.topicNumber);
+        const latestTopic = sortedTopics[sortedTopics.length - 1];
+        const pillsHtml = sortedTopics
+          .map(
+            (topic) => `
+              <a
+                href="${this.escapeHtml(topic.vercelUrl)}"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="bento-pill-link"
+                data-action="open-topic"
+                data-topic-id="${this.escapeHtml(topic.id)}"
+                aria-label="Abrir Tema ${topic.topicNumber} de ${this.escapeHtml(subject.name)}: ${this.escapeHtml(topic.shortTitle)}">
+                <span>${this.escapeHtml(topic.emoji || '📘')}</span>
+                <span>T${topic.topicNumber}</span>
+              </a>
+            `
+          )
+          .join('');
+
+        return `
+          <article class="bento-card" data-subject="${this.escapeHtml(subject.id)}">
+            <div class="bento-top">
+              <div class="bento-identity">
+                <span class="bento-icon" aria-hidden="true">${subject.icon}</span>
+                <div>
+                  <h2 class="bento-name">${this.escapeHtml(subject.name)}</h2>
+                  <p class="bento-latest">Último: ${this.escapeHtml(latestTopic ? latestTopic.shortTitle : '')}</p>
+                </div>
+              </div>
+              <span class="bento-count">${sortedTopics.length} ${sortedTopics.length === 1 ? 'tema' : 'temas'}</span>
+            </div>
+
+            <div class="bento-pills-row">
+              ${pillsHtml}
+            </div>
+
+            <button
+              type="button"
+              class="bento-filter-btn"
+              data-action="set-filter"
+              data-filter="${this.escapeHtml(subject.id)}">
+              <span>Ver detalles de ${this.escapeHtml(subject.shortName)}</span>
+              <span aria-hidden="true">→</span>
+            </button>
+          </article>
+        `;
+      })
+      .join('');
+
+    container.innerHTML = `
+      <div class="section-kicker">
+        <h2 class="section-kicker-title">Acceso rápido por asignatura</h2>
+      </div>
+      <div class="subjects-bento">${cardsHtml}</div>
+    `;
+  }
+
+  renderRecent() {
+    const container = document.getElementById('recent-container');
+    if (!container) return;
+
+    const validRecent = this.state.recent
+      .map((entry) => this.findTopicById(entry.id))
+      .filter(Boolean)
+      .slice(0, 3);
+
+    if (validRecent.length === 0 || this.searchQuery.trim()) {
+      container.hidden = true;
+      container.innerHTML = '';
+      return;
+    }
+
+    container.hidden = false;
+    const pillsHtml = validRecent
+      .map(
+        ({ subject, topic }) => `
+          <a
+            href="${this.escapeHtml(topic.vercelUrl)}"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="recent-pill"
+            data-subject="${this.escapeHtml(subject.id)}"
+            data-action="open-topic"
+            data-topic-id="${this.escapeHtml(topic.id)}">
+            <span aria-hidden="true">${this.escapeHtml(topic.emoji || subject.icon)}</span>
+            <span>${this.escapeHtml(subject.shortName)} · T${topic.topicNumber}: ${this.escapeHtml(topic.shortTitle)}</span>
+          </a>
+        `
+      )
+      .join('');
+
+    container.innerHTML = `
+      <div class="recent-left">
+        <span class="recent-label">🕒 Recientes:</span>
+        ${pillsHtml}
+      </div>
+      <button type="button" class="recent-clear-btn" data-action="clear-recent">Limpiar</button>
+    `;
+  }
+
+  renderFilterBar() {
+    const bar = document.getElementById('filter-bar');
+    if (!bar) return;
+
+    const totalTopics = this.getAllTopics().length;
+    const favCount = this.state.favorites.filter((id) => this.findTopicById(id)).length;
+
+    const buttons = [
+      {
+        id: 'all',
+        icon: '🌟',
+        label: 'Todas',
+        count: totalTopics,
+        subject: 'extras'
+      },
+      ...HUB_DATA.subjects.map((s) => ({
+        id: s.id,
+        icon: s.icon,
+        label: s.name,
+        count: s.topics.length,
+        subject: s.id
+      })),
+      {
+        id: 'favorites',
+        icon: '⭐',
+        label: 'Favoritos',
+        count: favCount,
+        subject: 'lengua'
+      },
+      {
+        id: 'extras',
+        icon: '🎵',
+        label: 'Música & Archivo',
+        count: HUB_DATA.extras.length,
+        subject: 'extras'
+      }
+    ];
+
+    bar.innerHTML = buttons
+      .map((btn) => {
+        const pressed = this.currentFilter === btn.id;
+        return `
+          <button
+            type="button"
+            class="filter-btn"
+            data-action="set-filter"
+            data-filter="${this.escapeHtml(btn.id)}"
+            data-subject="${this.escapeHtml(btn.subject)}"
+            aria-pressed="${pressed}">
+            <span aria-hidden="true">${btn.icon}</span>
+            <span>${this.escapeHtml(btn.label)}</span>
+            <span class="filter-count">${btn.count}</span>
+          </button>
+        `;
+      })
+      .join('');
   }
 
   setFilter(filterId) {
+    if (this.currentFilter === filterId) return;
     this.sound.playClick();
     this.currentFilter = filterId;
-
-    // Actualizar botones de filtro
-    const filterButtons = document.querySelectorAll('.filter-btn');
-    filterButtons.forEach(btn => {
-      const active = btn.getAttribute('data-filter') === filterId;
-      if (active) {
-        btn.classList.add('bg-slate-900', 'text-white', 'shadow-md');
-        btn.classList.remove('bg-white', 'text-slate-700', 'hover:bg-slate-100');
-      } else {
-        btn.classList.remove('bg-slate-900', 'text-white', 'shadow-md');
-        btn.classList.add('bg-white', 'text-slate-700', 'hover:bg-slate-100');
-      }
-    });
-
-    this.renderSubjects();
+    this.renderFilterBar();
+    this.renderBento();
+    this.renderSubjects(true);
+    this.scheduleResultAnnouncement();
   }
 
-  renderSubjects() {
+  recordTopicVisit(topicId) {
+    if (!topicId) return;
+    const filtered = this.state.recent.filter((entry) => entry.id !== topicId);
+    this.state.recent = [{ id: topicId, visitedAt: Date.now() }, ...filtered].slice(0, 5);
+    this.saveState();
+    this.renderRecent();
+  }
+
+  toggleFavorite(topicId) {
+    const idx = this.state.favorites.indexOf(topicId);
+    const added = idx === -1;
+    if (added) {
+      this.state.favorites.push(topicId);
+      this.sound.playCorrect();
+    } else {
+      this.state.favorites.splice(idx, 1);
+      this.sound.playClick();
+    }
+    this.saveState();
+    this.renderFilterBar();
+    this.renderSubjects(this.currentFilter === 'favorites');
+  }
+
+  toggleReviewed(topicId) {
+    const idx = this.state.reviewed.indexOf(topicId);
+    const marked = idx === -1;
+    if (marked) {
+      this.state.reviewed.push(topicId);
+      this.sound.playSuccess();
+      this.celebrateConfetti();
+      this.showToast('¡Tema marcado como repasado! Sigue así, Olivia.');
+    } else {
+      this.state.reviewed.splice(idx, 1);
+      this.sound.playClick();
+    }
+    this.saveState();
+    this.renderProgress();
+    this.renderSubjects(false);
+  }
+
+  celebrateConfetti() {
+    if (this.prefersReducedMotion() || typeof window.confetti !== 'function') return;
+    try {
+      window.confetti({
+        particleCount: 55,
+        spread: 65,
+        origin: { y: 0.7 }
+      });
+    } catch (e) {}
+  }
+
+  topicMatchesQuery(subject, topic, qNorm) {
+    if (!qNorm) return true;
+    const haystack = this.normalizeText(
+      [
+        subject.name,
+        subject.shortName,
+        topic.title,
+        topic.shortTitle,
+        `tema ${topic.topicNumber}`,
+        topic.summary,
+        ...(topic.keyPoints || [])
+      ].join(' ')
+    );
+    return haystack.includes(qNorm);
+  }
+
+  extraMatchesQuery(extra, qNorm) {
+    if (!qNorm) return true;
+    const linkNames = Array.isArray(extra.links) ? extra.links.map((l) => l.name).join(' ') : '';
+    const haystack = this.normalizeText(
+      [extra.name, extra.subject, extra.title, extra.summary, extra.tag, linkNames].join(' ')
+    );
+    return haystack.includes(qNorm);
+  }
+
+  countVisibleMatches() {
+    const qNorm = this.normalizeText(this.searchQuery);
+    let matches = 0;
+
+    if (this.currentFilter !== 'extras') {
+      const subjects =
+        this.currentFilter === 'all' || this.currentFilter === 'favorites'
+          ? HUB_DATA.subjects
+          : HUB_DATA.subjects.filter((s) => s.id === this.currentFilter);
+
+      subjects.forEach((subject) => {
+        subject.topics.forEach((topic) => {
+          const favOk = this.currentFilter !== 'favorites' || this.state.favorites.includes(topic.id);
+          if (favOk && this.topicMatchesQuery(subject, topic, qNorm)) {
+            matches += 1;
+          }
+        });
+      });
+    }
+
+    if (this.currentFilter === 'all' || this.currentFilter === 'extras') {
+      HUB_DATA.extras.forEach((extra) => {
+        if (this.extraMatchesQuery(extra, qNorm)) matches += 1;
+      });
+    }
+
+    return matches;
+  }
+
+  scheduleResultAnnouncement() {
+    if (this.announceTimeout) clearTimeout(this.announceTimeout);
+    this.announceTimeout = setTimeout(() => {
+      const count = this.countVisibleMatches();
+      this.announce(`${count} ${count === 1 ? 'resultado visible' : 'resultados visibles'}`);
+    }, 350);
+  }
+
+  announce(message) {
+    const announcer = document.getElementById('sr-announcer');
+    if (announcer) {
+      announcer.textContent = message;
+    }
+  }
+
+  renderSubjects(useTransition) {
     const container = document.getElementById('subjects-container');
     if (!container) return;
 
-    let html = '';
-    const q = this.searchQuery;
+    const updateDom = () => {
+      container.innerHTML = this.buildSubjectsMarkup();
+    };
 
-    // Filtrar asignaturas según filtro y búsqueda
-    let subjectsToRender = HUB_DATA.subjects;
-    if (this.currentFilter !== 'all' && this.currentFilter !== 'extras') {
-      subjectsToRender = HUB_DATA.subjects.filter(s => s.id === this.currentFilter);
+    if (useTransition && document.startViewTransition && !this.prefersReducedMotion()) {
+      document.startViewTransition(updateDom);
+    } else {
+      updateDom();
     }
+  }
 
+  buildSubjectsMarkup() {
+    const qNorm = this.normalizeText(this.searchQuery);
+    let html = '';
     let totalMatches = 0;
 
     if (this.currentFilter !== 'extras') {
-      subjectsToRender.forEach(subject => {
-        // Filtrar temas que coincidan con la búsqueda
-        const matchingTopics = subject.topics.filter(topic => {
-          if (!q) return true;
-          return topic.title.toLowerCase().includes(q) ||
-                 topic.summary.toLowerCase().includes(q) ||
-                 topic.keyPoints.some(k => k.toLowerCase().includes(q)) ||
-                 subject.name.toLowerCase().includes(q);
+      const subjectsToRender =
+        this.currentFilter === 'all' || this.currentFilter === 'favorites'
+          ? HUB_DATA.subjects
+          : HUB_DATA.subjects.filter((s) => s.id === this.currentFilter);
+
+      subjectsToRender.forEach((subject) => {
+        const matchingTopics = subject.topics.filter((topic) => {
+          const favOk = this.currentFilter !== 'favorites' || this.state.favorites.includes(topic.id);
+          return favOk && this.topicMatchesQuery(subject, topic, qNorm);
         });
 
         if (matchingTopics.length > 0) {
@@ -119,15 +672,8 @@ class HubApp {
       });
     }
 
-    // Renderizar extras si el filtro es 'all' o 'extras'
     if (this.currentFilter === 'all' || this.currentFilter === 'extras') {
-      const matchingExtras = HUB_DATA.extras.filter(extra => {
-        if (!q) return true;
-        return extra.title.toLowerCase().includes(q) ||
-               extra.summary.toLowerCase().includes(q) ||
-               extra.name.toLowerCase().includes(q);
-      });
-
+      const matchingExtras = HUB_DATA.extras.filter((extra) => this.extraMatchesQuery(extra, qNorm));
       if (matchingExtras.length > 0) {
         totalMatches += matchingExtras.length;
         html += this.renderExtrasSection(matchingExtras);
@@ -135,207 +681,270 @@ class HubApp {
     }
 
     if (totalMatches === 0) {
-      html = `
-        <div class="text-center py-12 px-4 bg-white rounded-3xl border-2 border-dashed border-slate-300">
-          <div class="text-5xl mb-3">🔍</div>
-          <h3 class="text-xl font-bold text-slate-800 mb-1">No se encontraron temas con "${this.escapeHtml(q)}"</h3>
-          <p class="text-slate-500 mb-4 text-sm">Prueba con palabras clave como <em>plantas, agudas, salud, fracciones, números romanos</em>.</p>
-          <button onclick="app.clearSearch()" class="btn-bounce px-5 py-2.5 bg-indigo-600 text-white rounded-xl text-sm font-bold shadow-md">
+      if (this.currentFilter === 'favorites' && !qNorm) {
+        return `
+          <div class="empty-state">
+            <div class="empty-icon" aria-hidden="true">⭐</div>
+            <h2 class="empty-title">Aún no tienes temas favoritos</h2>
+            <p class="empty-desc">Pulsa la estrella ⭐ en cualquier tema para tenerlo siempre a mano aquí.</p>
+            <button type="button" class="empty-reset-btn" data-action="set-filter" data-filter="all">
+              Explorar todas las asignaturas
+            </button>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="empty-state">
+          <div class="empty-icon" aria-hidden="true">🔍</div>
+          <h2 class="empty-title">No encontramos temas con "${this.escapeHtml(this.searchQuery)}"</h2>
+          <p class="empty-desc">Prueba con palabras como <em>multiplicación, llanas, plantas, salud, números romanos o reinos</em>.</p>
+          <button type="button" class="empty-reset-btn" data-action="clear-search">
             Limpiar búsqueda y ver todo
           </button>
         </div>
       `;
     }
 
-    container.innerHTML = html;
+    return html;
   }
 
   renderSubjectSection(subject, topics) {
-    const cardBorderClass = subject.id === 'matematicas' ? 'card-math' :
-                           subject.id === 'lengua' ? 'card-lengua' : 'card-science';
-
-    const cardsHtml = topics.map(topic => this.renderTopicCard(subject, topic, cardBorderClass)).join('');
+    const maxTopicNum = Math.max(...subject.topics.map((t) => t.topicNumber));
+    const cardsHtml = topics.map((topic) => this.renderTopicCard(subject, topic, maxTopicNum)).join('');
 
     return `
-      <section class="mb-12" id="section-${subject.id}">
-        <!-- Encabezado de la Asignatura -->
-        <div class="flex flex-wrap items-center justify-between gap-3 mb-6 pb-3 border-b-2 border-slate-200">
-          <div class="flex items-center gap-3">
-            <span class="text-3xl p-2.5 bg-white rounded-2xl border-2 border-slate-200 shadow-sm">${subject.icon}</span>
+      <section class="subject-section" id="section-${this.escapeHtml(subject.id)}" data-subject="${this.escapeHtml(subject.id)}">
+        <div class="subject-header">
+          <div class="subject-header-main">
+            <span class="subject-icon-box" aria-hidden="true">${subject.icon}</span>
             <div>
-              <div class="flex items-center gap-2">
-                <h2 class="text-2xl font-black text-slate-800 tracking-tight">${subject.name}</h2>
-                <span class="text-xs px-2.5 py-1 rounded-full font-bold border ${subject.badgeColor}">
+              <div class="subject-title-row">
+                <h2 class="subject-title">${this.escapeHtml(subject.name)}</h2>
+                <span class="subject-count-badge">
                   ${topics.length} ${topics.length === 1 ? 'tema' : 'temas'}
                 </span>
               </div>
-              <p class="text-xs sm:text-sm text-slate-500 font-medium">${subject.description}</p>
+              <p class="subject-desc">${this.escapeHtml(subject.description)}</p>
             </div>
           </div>
         </div>
 
-        <!-- Cuadrícula de Temas -->
-        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <div class="topics-grid">
           ${cardsHtml}
         </div>
       </section>
     `;
   }
 
-  renderTopicCard(subject, topic, cardBorderClass) {
-    const keyPointsHtml = topic.keyPoints.map(point => `
-      <li class="flex items-start gap-1.5 text-xs text-slate-600">
-        <span class="text-emerald-500 font-bold">✓</span>
-        <span>${point}</span>
-      </li>
-    `).join('');
+  renderTopicCard(subject, topic, maxTopicNum) {
+    const isFav = this.state.favorites.includes(topic.id);
+    const isReviewed = this.state.reviewed.includes(topic.id);
+    const isLatest = topic.topicNumber === maxTopicNum;
+
+    const keyPointsHtml = (topic.keyPoints || [])
+      .map(
+        (point) => `
+          <li class="keypoints-item">
+            <span class="keypoints-check" aria-hidden="true">✓</span>
+            <span>${this.escapeHtml(point)}</span>
+          </li>
+        `
+      )
+      .join('');
 
     return `
-      <div class="card-playful ${cardBorderClass} p-6 flex flex-col justify-between">
-        <div>
-          <!-- Header de la tarjeta -->
-          <div class="flex items-center justify-between gap-2 mb-3">
-            <span class="px-3 py-1 rounded-xl text-xs font-black uppercase tracking-wider ${subject.badgeColor}">
-              Tema ${topic.topicNumber}
-            </span>
-            <div class="flex items-center gap-1.5 text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-200">
-              <span class="w-2 h-2 rounded-full bg-emerald-500 pulse-live"></span>
+      <article class="topic-card" data-subject="${this.escapeHtml(subject.id)}" style="view-transition-name: card-${this.escapeHtml(topic.id)}">
+        <header class="card-header">
+          <div class="card-badges">
+            <span class="topic-badge">Tema ${topic.topicNumber}</span>
+            ${isLatest ? '<span class="new-badge">Nuevo</span>' : ''}
+            <span class="live-badge">
+              <span class="live-dot" aria-hidden="true"></span>
               <span>En línea</span>
-            </div>
+            </span>
           </div>
 
-          <!-- Título y emoji -->
-          <div class="flex items-start gap-2 mb-2">
-            <span class="text-2xl">${topic.emoji || '📘'}</span>
-            <h3 class="text-lg font-black text-slate-800 leading-snug">
-              ${topic.title}
-            </h3>
+          <div class="card-quick-toggles">
+            <button
+              type="button"
+              class="card-icon-btn"
+              data-action="toggle-favorite"
+              data-toggle="favorite"
+              data-topic-id="${this.escapeHtml(topic.id)}"
+              aria-pressed="${isFav}"
+              aria-label="${isFav ? 'Quitar de favoritos' : 'Añadir a favoritos'}: ${this.escapeHtml(topic.title)}">
+              ${isFav ? '★' : '☆'}
+            </button>
+            <button
+              type="button"
+              class="card-icon-btn"
+              data-action="toggle-reviewed"
+              data-toggle="reviewed"
+              data-topic-id="${this.escapeHtml(topic.id)}"
+              aria-pressed="${isReviewed}"
+              aria-label="${isReviewed ? 'Desmarcar como repasado' : 'Marcar como repasado'}: ${this.escapeHtml(topic.title)}">
+              ✓
+            </button>
           </div>
+        </header>
 
-          <!-- Resumen -->
-          <p class="text-xs text-slate-500 font-medium mb-4 leading-relaxed">
-            ${topic.summary}
-          </p>
+        <div class="card-title-row">
+          <span class="card-emoji" aria-hidden="true">${this.escapeHtml(topic.emoji || '📘')}</span>
+          <h3 class="card-title">
+            <a
+              href="${this.escapeHtml(topic.vercelUrl)}"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="card-link"
+              data-action="open-topic"
+              data-topic-id="${this.escapeHtml(topic.id)}">
+              ${this.escapeHtml(topic.title)}
+            </a>
+          </h3>
+        </div>
 
-          <!-- Puntos clave del tema -->
-          <div class="bg-slate-50 rounded-xl p-3 border border-slate-100 mb-5">
-            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400 block mb-1.5">Saberes clave:</span>
-            <ul class="space-y-1">
+        <div class="card-content">
+          <p class="card-summary">${this.escapeHtml(topic.summary)}</p>
+          <div class="keypoints-box">
+            <span class="keypoints-label">Saberes clave</span>
+            <ul class="keypoints-list" role="list">
               ${keyPointsHtml}
             </ul>
           </div>
         </div>
 
-        <!-- Acciones directas -->
-        <div class="pt-4 border-t border-slate-100 flex flex-col gap-2">
-          <!-- Botón Principal: Abrir Tema -->
-          <a href="${topic.vercelUrl}" target="_blank" rel="noopener noreferrer" 
-             onclick="app.onTopicClick('${topic.title}')"
-             class="btn-bounce w-full py-3 px-4 rounded-xl font-black text-sm text-center text-white bg-gradient-to-r ${subject.gradient} shadow-md flex items-center justify-center gap-2 hover:opacity-95">
+        <footer class="card-footer">
+          <span class="cta-pill" aria-hidden="true">
             <span>Entrar al Tema ${topic.topicNumber}</span>
             <span>🚀</span>
-          </a>
+          </span>
 
-          <!-- Botones secundarios: Copiar URL y Ver GitHub -->
-          <div class="flex items-center gap-2">
-            <button onclick="app.copyUrl('${topic.vercelUrl}', '${topic.title}')" 
-                    class="btn-bounce flex-1 py-2 px-3 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center gap-1.5 border border-slate-200">
-              <span>📋</span>
+          <div class="card-secondary-actions">
+            <button
+              type="button"
+              class="secondary-btn secondary-btn--grow"
+              data-action="copy-url"
+              data-url="${this.escapeHtml(topic.vercelUrl)}"
+              data-title="${this.escapeHtml(topic.title)}"
+              aria-label="Copiar URL de ${this.escapeHtml(topic.title)}">
+              <span aria-hidden="true">📋</span>
               <span>Copiar URL</span>
             </button>
-            <a href="${topic.githubUrl}" target="_blank" rel="noopener noreferrer"
-               class="btn-bounce py-2 px-3 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center gap-1 border border-slate-200" title="Ver código en GitHub">
-              <span>🐙</span>
+            <a
+              href="${this.escapeHtml(topic.githubUrl)}"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="secondary-btn"
+              aria-label="Ver código en GitHub de ${this.escapeHtml(topic.title)}">
+              <span aria-hidden="true">🐙</span>
               <span>GitHub</span>
             </a>
           </div>
-        </div>
-      </div>
+        </footer>
+      </article>
     `;
   }
 
   renderExtrasSection(extras) {
-    const extrasCards = extras.map(item => {
-      let linksHtml = '';
-      if (item.vercelUrl) {
-        linksHtml = `
-          <a href="${item.vercelUrl}" target="_blank" rel="noopener noreferrer"
-             class="btn-bounce w-full py-2.5 px-4 rounded-xl font-bold text-xs text-center text-white bg-slate-800 hover:bg-slate-900 shadow flex items-center justify-center gap-1.5">
-            <span>Abrir Aplicación</span> <span>🚀</span>
-          </a>
-        `;
-      } else if (item.links) {
-        linksHtml = `
-          <div class="grid grid-cols-3 gap-2">
-            ${item.links.map(l => `
-              <a href="${l.url}" target="_blank" rel="noopener noreferrer"
-                 class="btn-bounce py-2 px-2 rounded-lg text-center font-bold text-[11px] bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200">
-                ${l.name}
-              </a>
-            `).join('')}
-          </div>
-        `;
-      }
+    const cardsHtml = extras
+      .map((item) => {
+        let actionsHtml = '';
+        if (item.vercelUrl) {
+          actionsHtml = `
+            <a
+              href="${this.escapeHtml(item.vercelUrl)}"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="extra-primary-link">
+              <span>Abrir Aplicación</span>
+              <span aria-hidden="true">🚀</span>
+            </a>
+          `;
+        } else if (Array.isArray(item.links)) {
+          actionsHtml = `
+            <div class="extra-links-grid">
+              ${item.links
+                .map(
+                  (link) => `
+                    <a
+                      href="${this.escapeHtml(link.url)}"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="extra-mini-link">
+                      ${this.escapeHtml(link.name)}
+                    </a>
+                  `
+                )
+                .join('')}
+            </div>
+          `;
+        }
 
-      return `
-        <div class="card-playful p-5 flex flex-col justify-between">
-          <div>
-            <div class="flex items-center justify-between mb-2">
-              <span class="text-xs font-bold text-slate-500 uppercase">${item.subject}</span>
-              <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">${item.tag}</span>
+        return `
+          <article class="extra-card">
+            <div>
+              <div class="extra-top">
+                <span class="extra-subject">${this.escapeHtml(item.subject)}</span>
+                <span class="extra-tag">${this.escapeHtml(item.tag)}</span>
+              </div>
+              <div class="extra-title-row">
+                <span aria-hidden="true" style="font-size: 1.5rem;">${item.icon}</span>
+                <h3 class="extra-title">${this.escapeHtml(item.title)}</h3>
+              </div>
+              <p class="extra-summary">${this.escapeHtml(item.summary)}</p>
             </div>
-            <div class="flex items-center gap-2 mb-2">
-              <span class="text-2xl">${item.icon}</span>
-              <h4 class="font-bold text-slate-800 text-sm">${item.title}</h4>
-            </div>
-            <p class="text-xs text-slate-500 mb-4">${item.summary}</p>
-          </div>
-          <div>${linksHtml}</div>
-        </div>
-      `;
-    }).join('');
+            <div>${actionsHtml}</div>
+          </article>
+        `;
+      })
+      .join('');
 
     return `
-      <section class="mb-12" id="section-extras">
-        <div class="flex items-center gap-3 mb-6 pb-3 border-b-2 border-slate-200">
-          <span class="text-3xl p-2.5 bg-white rounded-2xl border-2 border-slate-200 shadow-sm">⭐</span>
-          <div>
-            <h2 class="text-2xl font-black text-slate-800 tracking-tight">Música y Archivo Histórico</h2>
-            <p class="text-xs sm:text-sm text-slate-500 font-medium">Otros proyectos educativos interactivos y repositorios complementarios.</p>
+      <section class="subject-section" id="section-extras" data-subject="extras">
+        <div class="subject-header">
+          <div class="subject-header-main">
+            <span class="subject-icon-box" aria-hidden="true">⭐</span>
+            <div>
+              <div class="subject-title-row">
+                <h2 class="subject-title">Música y Archivo Histórico</h2>
+                <span class="subject-count-badge">${extras.length} recursos</span>
+              </div>
+              <p class="subject-desc">Otros proyectos educativos interactivos y repositorios complementarios de 3.º de Primaria.</p>
+            </div>
           </div>
         </div>
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-          ${extrasCards}
-        </div>
+        <div class="extras-grid">${cardsHtml}</div>
       </section>
     `;
   }
 
-  onTopicClick(title) {
-    this.sound.playCelebration();
-  }
-
-  copyUrl(url, title) {
+  copyUrl(url, title, triggerEl) {
     this.sound.playCorrect();
+    this.lastFocusedBeforeToast = triggerEl || document.activeElement;
+
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(url).then(() => {
-        this.showToast(`¡Enlace copiado! ${url}`);
-      }).catch(() => {
-        this.fallbackCopy(url);
-      });
+      navigator.clipboard
+        .writeText(url)
+        .then(() => {
+          this.showToast(`¡Enlace copiado! (${title})`);
+        })
+        .catch(() => {
+          this.fallbackCopy(url, title);
+        });
     } else {
-      this.fallbackCopy(url);
+      this.fallbackCopy(url, title);
     }
   }
 
-  fallbackCopy(url) {
+  fallbackCopy(url, title) {
     const input = document.createElement('input');
     input.value = url;
     document.body.appendChild(input);
     input.select();
     try {
       document.execCommand('copy');
-      this.showToast(`¡Enlace copiado! ${url}`);
+      this.showToast(`¡Enlace copiado! (${title})`);
     } catch (e) {
       window.prompt('Copia este enlace:', url);
     }
@@ -348,27 +957,76 @@ class HubApp {
     if (!toast || !toastMsg) return;
 
     toastMsg.textContent = message;
-    toast.classList.add('show');
 
+    const supportsPopover = Object.hasOwn(HTMLElement.prototype, 'popover');
+    if (supportsPopover && typeof toast.showPopover === 'function') {
+      try {
+        if (!toast.matches(':popover-open')) {
+          toast.showPopover();
+        }
+      } catch (e) {
+        toast.classList.add('is-open');
+      }
+    } else {
+      toast.classList.add('is-open');
+    }
+
+    if (typeof document.ariaNotify === 'function') {
+      document.ariaNotify(message);
+    } else {
+      this.announce(message);
+    }
+
+    this.scheduleToastHide();
+  }
+
+  scheduleToastHide() {
     if (this.toastTimeout) clearTimeout(this.toastTimeout);
     this.toastTimeout = setTimeout(() => {
-      toast.classList.remove('show');
-    }, 3000);
+      const toast = document.getElementById('toast-notification');
+      if (toast && toast.contains(document.activeElement)) {
+        return;
+      }
+      this.hideToast(false);
+    }, 4000);
+  }
+
+  hideToast(restoreFocus) {
+    const toast = document.getElementById('toast-notification');
+    if (!toast) return;
+
+    if (this.toastTimeout) clearTimeout(this.toastTimeout);
+
+    const supportsPopover = Object.hasOwn(HTMLElement.prototype, 'popover');
+    if (supportsPopover && typeof toast.hidePopover === 'function') {
+      try {
+        if (toast.matches(':popover-open')) {
+          toast.hidePopover();
+        }
+      } catch (e) {}
+    }
+    toast.classList.remove('is-open');
+
+    if (restoreFocus && this.lastFocusedBeforeToast && typeof this.lastFocusedBeforeToast.focus === 'function') {
+      this.lastFocusedBeforeToast.focus();
+      this.lastFocusedBeforeToast = null;
+    }
   }
 
   clearSearch() {
     this.searchQuery = '';
     const searchInput = document.getElementById('search-input');
+    const searchClear = document.getElementById('search-clear');
     if (searchInput) searchInput.value = '';
+    if (searchClear) searchClear.hidden = true;
     this.currentFilter = 'all';
-    this.setFilter('all');
-  }
-
-  escapeHtml(str) {
-    return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    this.renderFilterBar();
+    this.renderBento();
+    this.renderRecent();
+    this.renderSubjects(true);
+    this.scheduleResultAnnouncement();
   }
 }
 
-// Inicializar la aplicación global
 const app = new HubApp();
 window.app = app;
